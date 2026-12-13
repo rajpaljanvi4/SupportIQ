@@ -1,0 +1,4 @@
+{"case_id":"E001","evidence":"Refund processing takes five business days.","claim":"Refund processing takes five business days.","expected_label":"Supported"}
+{"case_id":"E002","evidence":"Refund processing takes five business days.","claim":"Refunds take ten days.","expected_label":"Contradicted"}
+{"case_id":"E003","evidence":"Refund processing takes five business days.","claim":"Refunds can be paid in cash.","expected_label":"Unsupported"}
+{"case_id":"E004","evidence":"Refund processing takes five business days.","claim":"Refunds take five or six days.","expected_label":"Uncertain"}

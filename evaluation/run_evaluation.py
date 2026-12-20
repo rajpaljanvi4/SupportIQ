@@ -1,12 +1,23 @@
 import json
 import sys
+import os
+
 from pathlib import Path
 from collections import Counter
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from app.services.ticket_draft import verify_draft_claims
+from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+load_dotenv(PROJECT_ROOT / ".env", override=True)
+
+
+
+from app.api.tickets import get_draft_provider
+from app.services.ticket_draft import verify_draft_claims
+
+
+
 DATASET_PATH = PROJECT_ROOT / "eval_cases.jsonl"
 
 
@@ -45,7 +56,15 @@ def calculate_metrics(expected_labels, predicted_labels):
     }
 
 
+
 def evaluate_cases(cases):
+    provider = get_draft_provider()
+
+    if provider is None:
+        raise RuntimeError(
+            "Gemini provider unavailable. Check GEMINI_API_KEY in .env"
+        )
+
     expected_labels = []
     predicted_labels = []
 
@@ -59,30 +78,29 @@ def evaluate_cases(cases):
             "tier": "T1",
         }
 
-        # Temporary controlled provider for testing integration.
-        def test_provider(prompt):
-            return json.dumps({
-                "claims": [{
-                    "claim": case["claim"],
-                    "verdict": case["expected_label"],
-                    "rationale": "Controlled test response.",
-                    "references": [index],
-                }]
-            })
-
         result = verify_draft_claims(
             draft=case["claim"],
             sources=[source],
-            provider=test_provider,
+            provider=provider,
         )
 
-        expected_labels.append(case["expected_label"])
-        predicted_labels.append(result["claims"][0]["verdict"])
+        claims = result["claims"]
+
+        if len(claims) != 1:
+            raise ValueError(
+                f"{case['case_id']}: Expected 1 claim, "
+                f"but verifier returned {len(claims)}"
+            )
+
+        predicted = claims[0]["verdict"]
+        expected = case["expected_label"]
+
+        expected_labels.append(expected)
+        predicted_labels.append(predicted)
 
         print(
             f"{case['case_id']}: "
-            f"Expected={case['expected_label']}, "
-            f"Predicted={result['claims'][0]['verdict']}"
+            f"Expected={expected}, Predicted={predicted}"
         )
 
     return expected_labels, predicted_labels

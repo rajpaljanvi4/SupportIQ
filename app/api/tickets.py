@@ -1,6 +1,7 @@
 
 import os
-
+import time
+from google import genai
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from google import genai
@@ -26,16 +27,38 @@ def get_db():
 
 def get_draft_provider() -> DraftProvider | None:
     api_key = os.getenv("GEMINI_API_KEY")
+
     if not api_key:
         return None
 
+    
     def generate(prompt: str) -> str:
-        with genai.Client(api_key=api_key) as client:
-            response = client.interactions.create(
-                model="gemini-3.8-flash",
-                input=prompt,
-            )
-        return response.output_text or ""
+        for attempt in range(3):
+            try:
+                with genai.Client(api_key=api_key) as client:
+                    response = client.interactions.create(
+                        model="gemini-3.8-flash",
+                        input=prompt,
+                    )
+
+                return response.output_text or ""
+
+            except Exception as exc:
+                if getattr(exc, "code", None) != 503:
+                    raise
+                
+                if attempt == 2:
+                    raise
+
+                wait_seconds = 2 ** (attempt + 1)
+                print(
+                    f"Gemini temporarily unavailable. "
+                    f"Retrying in {wait_seconds} seconds..."
+                )
+                time.sleep(wait_seconds)
+
+        return ""
+
 
     return generate
 

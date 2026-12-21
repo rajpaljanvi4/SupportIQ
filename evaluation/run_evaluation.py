@@ -31,29 +31,100 @@ def load_evaluation_cases():
 
     return cases
 
-from collections import Counter
-
 
 def calculate_metrics(expected_labels, predicted_labels):
-    total = len(expected_labels)
+    labels = [
+        "Supported",
+        "Contradicted",
+        "Unsupported",
+        "Uncertain",
+    ]
 
-    if total == 0:
-        return {"accuracy": 0.0, "total": 0}
+    if len(expected_labels) != len(predicted_labels):
+        raise ValueError(
+            "Expected and predicted labels must have equal length"
+        )
+
+    if not expected_labels:
+        raise ValueError(
+            "Evaluation dataset cannot be empty"
+        )
+
+    confusion_matrix = {
+        actual: {predicted: 0 for predicted in labels}
+        for actual in labels
+    }
+
+    for actual, predicted in zip(expected_labels, predicted_labels):
+        if actual not in labels or predicted not in labels:
+            raise ValueError("Unknown evaluation label")
+
+        confusion_matrix[actual][predicted] += 1
 
     correct = sum(
-        expected == predicted
-        for expected, predicted in zip(
-            expected_labels, predicted_labels
-        )
+        confusion_matrix[label][label]
+        for label in labels
     )
+
+    total = len(expected_labels)
+
+    expected_distribution = Counter(expected_labels)
+    predicted_distribution = Counter(predicted_labels)
+    
+    # for calculating precision, recall, and F1-score for each class 
+    
+    class_metrics = {}
+
+    for label in labels:
+        true_positive = confusion_matrix[label][label]
+
+        false_positive = sum(
+            confusion_matrix[actual][label]
+            for actual in labels
+            if actual != label
+        )
+
+        false_negative = sum(
+            confusion_matrix[label][predicted]
+            for predicted in labels
+            if predicted != label
+        )
+
+        precision = (
+            true_positive / (true_positive + false_positive)
+            if true_positive + false_positive > 0
+            else 0
+        )
+
+        recall = (
+            true_positive / (true_positive + false_negative)
+            if true_positive + false_negative > 0
+            else 0
+        )
+
+        f1_score = (
+            2 * precision * recall / (precision + recall)
+            if precision + recall > 0
+            else 0
+        )
+
+        class_metrics[label] = {
+            "precision": precision,
+            "recall": recall,
+            "f1_score": f1_score,
+        }
 
     return {
         "accuracy": correct / total,
         "correct": correct,
         "total": total,
-        "expected_distribution": dict(Counter(expected_labels)),
-        "predicted_distribution": dict(Counter(predicted_labels)),
+        "expected_distribution": dict(expected_distribution),
+        "predicted_distribution": dict(predicted_distribution),
+        "confusion_matrix": confusion_matrix,
+        "class_metrics": class_metrics,
     }
+
+
 
 
 
@@ -123,5 +194,39 @@ if __name__ == "__main__":
     print(f"Correct: {metrics['correct']}/{metrics['total']}")
     print("Expected labels:", metrics["expected_distribution"])
     print("Predicted labels:", metrics["predicted_distribution"])
+    
+    #  Confusion Matrix
+    labels = [
+        "Supported",
+        "Contradicted",
+        "Unsupported",
+        "Uncertain",
+    ]
+    
+    print("\nConfusion Matrix:")
+    print(f"{'Actual / Predicted':<20}", end="")
+
+    for label in labels:
+        print(f"{label:<15}", end="")
+
+    print()
+
+    for actual in labels:
+        print(f"{actual:<20}", end="")
+
+        for predicted in labels:
+            value = metrics["confusion_matrix"][actual][predicted]
+            print(f"{value:<15}", end="")
+
+        print()
+        
+    # Per-class metrics
+    print("\nPer-Class Metrics:")
+
+    for label, values in metrics["class_metrics"].items():
+        print(f"\n{label}")
+        print(f"Precision: {values['precision']:.2%}")
+        print(f"Recall:    {values['recall']:.2%}")
+        print(f"F1-score:  {values['f1_score']:.2%}")
 
 

@@ -2,7 +2,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from httpx import Request
 from google.genai import types
+from google.genai._gaos.lib.compat_errors import APITimeoutError
 from google.genai.errors import ServerError
 
 import app.api.tickets as tickets_api
@@ -120,5 +122,23 @@ def test_provider_does_not_retry_other_non_503_errors(monkeypatch):
         provider("prompt")
 
     assert error.value.status_code == 500
+    client.interactions.create.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_provider_propagates_timeout_without_retry(monkeypatch):
+    timeout_error = APITimeoutError(
+        request=Request("POST", "https://example.test")
+    )
+    client, _client_factory = mock_genai_client(monkeypatch, [timeout_error])
+    sleep = MagicMock()
+    monkeypatch.setattr(tickets_api.time, "sleep", sleep)
+
+    provider = tickets_api.get_draft_provider()
+
+    with pytest.raises(APITimeoutError) as error:
+        provider("prompt")
+
+    assert error.value is timeout_error
     client.interactions.create.assert_called_once()
     sleep.assert_not_called()

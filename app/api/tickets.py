@@ -2,9 +2,10 @@
 import os
 import time
 from google import genai
+from google.genai import types
+from google.genai.errors import ClientError, ServerError
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from google import genai
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -18,6 +19,8 @@ from app.services.ticket_draft import (
 )
 
 router = APIRouter(prefix="/tickets", tags=["Tickets"])
+MAX_PROVIDER_ATTEMPTS = 4
+MAX_RETRY_DELAY_SECONDS = 4
 
 
 def get_db():
@@ -33,28 +36,42 @@ def get_draft_provider() -> DraftProvider | None:
 
     
     def generate(prompt: str) -> str:
-        for attempt in range(3):
+        for attempt in range(MAX_PROVIDER_ATTEMPTS):
             try:
-                with genai.Client(api_key=api_key) as client:
+                with genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(
+                        retry_options=types.HttpRetryOptions(attempts=1)
+                    ),
+                ) as client:
                     response = client.interactions.create(
                         model="gemini-3.8-flash",
                         input=prompt,
+                        timeout=30,
                     )
 
                 return response.output_text or ""
 
-            except Exception as exc:
-                if getattr(exc, "code", None) != 503:
-                    raise
-                
-                if attempt == 2:
+            except ClientError as exc:
+                if exc.code == 429:
+                    raise DraftProviderError(
+                        "Gemini rate limit or quota exhausted (HTTP 429)"
+                    ) from exc
+                raise
+            except ServerError as exc:
+                if (
+                    exc.code != 503
+                    or attempt == MAX_PROVIDER_ATTEMPTS - 1
+                ):
                     raise
 
-                wait_seconds = 2 ** (attempt + 1)
+                wait_seconds = min(2**attempt, MAX_RETRY_DELAY_SECONDS)
+
                 print(
                     f"Gemini temporarily unavailable. "
                     f"Retrying in {wait_seconds} seconds..."
                 )
+
                 time.sleep(wait_seconds)
 
         return ""

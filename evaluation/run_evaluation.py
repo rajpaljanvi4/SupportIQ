@@ -1,5 +1,6 @@
 import json
 import sys
+from datetime import datetime, timezone
 import os
 
 from pathlib import Path
@@ -14,7 +15,10 @@ load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 
 from app.api.tickets import get_draft_provider
-from app.services.ticket_draft import verify_draft_claims
+from app.services.ticket_draft import (
+    DraftProviderError,
+    verify_draft_claims,
+)
 
 
 
@@ -126,18 +130,79 @@ def calculate_metrics(expected_labels, predicted_labels):
 
 
 
+def save_evaluation_report(
+    case_results,
+    metrics,
+    failed_cases,
+    not_run_cases,
+    total_dataset_cases,
+):
+    reports_dir = PROJECT_ROOT / "evaluation" / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+
+    timestamp = datetime.now(timezone.utc)
+
+    filename = (
+        f"evaluation_{timestamp.strftime('%Y%m%d_%H%M%S')}.json"
+    )
+
+    report = {
+        "evaluation_timestamp": timestamp.isoformat(),
+        "dataset": DATASET_PATH.name,
+        "status": (
+            "completed"
+            if not failed_cases and not not_run_cases
+            else "partial"
+        ),
+        "total_dataset_cases": total_dataset_cases,
+        "completed_cases": len(case_results),
+        "evaluated_cases": len(case_results),
+        "failed_cases_count": len(failed_cases),
+        "not_run_cases_count": len(not_run_cases),
+        "metrics_scope": "evaluated_cases_only",
+        "metrics": metrics,
+        "case_results": case_results,
+        "failed_cases": failed_cases,
+        "not_run_cases": not_run_cases,
+    }
+
+    report_path = reports_dir / filename
+
+    with report_path.open("w", encoding="utf-8") as file:
+        json.dump(report, file, indent=4, ensure_ascii=False)
+
+    print(f"\nEvaluation report saved: {report_path}")
+
+    return report_path
+
+
 
 
 def evaluate_cases(cases):
     provider = get_draft_provider()
 
     if provider is None:
-        raise RuntimeError(
-            "Gemini provider unavailable. Check GEMINI_API_KEY in .env"
+        failed_cases = [
+            {
+                "case_id": case["case_id"],
+                "error": "Gemini provider unavailable",
+                "reason": "Provider configuration unavailable",
+            }
+            for case in cases
+        ]
+        return (
+            [],
+            [],
+            [],
+            failed_cases,
+            [],
         )
 
     expected_labels = []
     predicted_labels = []
+    case_results = []
+    failed_cases = []
+    not_run_cases = []
 
     for index, case in enumerate(cases, start=1):
         source = {
@@ -149,34 +214,89 @@ def evaluate_cases(cases):
             "tier": "T1",
         }
 
-        result = verify_draft_claims(
-            draft=case["claim"],
-            sources=[source],
-            provider=provider,
-        )
-
-        claims = result["claims"]
-
-        if len(claims) != 1:
-            raise ValueError(
-                f"{case['case_id']}: Expected 1 claim, "
-                f"but verifier returned {len(claims)}"
+        try:
+            result = verify_draft_claims(
+                draft=case["claim"],
+                sources=[source],
+                provider=provider,
             )
 
-        predicted = claims[0]["verdict"]
-        expected = case["expected_label"]
+            claims = result["claims"]
 
-        expected_labels.append(expected)
-        predicted_labels.append(predicted)
+            if len(claims) != 1:
+                raise ValueError(
+                    f"Expected 1 claim, but verifier returned {len(claims)}"
+                )
 
-        print(
-            f"{case['case_id']}: "
-            f"Expected={expected}, Predicted={predicted}"
-        )
+            verified_claim = claims[0]
 
-    return expected_labels, predicted_labels
+            predicted = verified_claim["verdict"]
+            expected = case["expected_label"]
+
+            is_correct = predicted == expected
+
+            expected_labels.append(expected)
+            predicted_labels.append(predicted)
+
+            case_result = {
+                "case_id": case["case_id"],
+                "evidence": case["evidence"],
+                "claim": case["claim"],
+                "expected_label": expected,
+                "predicted_label": predicted,
+                "correct": is_correct,
+                "rationale": verified_claim["rationale"],
+                "references": verified_claim["references"],
+            }
+
+            case_results.append(case_result)
+
+            print(
+                f"{case['case_id']}: "
+                f"Expected={expected}, "
+                f"Predicted={predicted}, "
+                f"Correct={is_correct}"
+            )
+
+        except (DraftProviderError, ValueError) as exc:
+            reason = (
+                "Provider failure"
+                if isinstance(exc, DraftProviderError)
+                else "Evaluation result failure"
+            )
+            failed_cases.append({
+                "case_id": case["case_id"],
+                "error": str(exc),
+                "reason": reason,
+            })
+
+            print(
+                f"{case['case_id']}: FAILED - {reason}."
+            )
+
+            not_run_cases = [
+                {
+                    "case_id": not_run_case["case_id"],
+                    "reason": "Evaluation stopped after a failed case",
+                }
+                for not_run_case in cases[index:]
+            ]
+            print(
+                "Stopping evaluation; remaining cases are recorded as not run."
+            )
+            break
+
+    return (
+        expected_labels,
+        predicted_labels,
+        case_results,
+        failed_cases,
+        not_run_cases,
+    )
+
 
     
+
 if __name__ == "__main__":
     evaluation_cases = load_evaluation_cases()
 
@@ -185,48 +305,90 @@ if __name__ == "__main__":
     for case in evaluation_cases:
         print(case["case_id"], "->", case["expected_label"])
 
-    expected_labels, predicted_labels = evaluate_cases(evaluation_cases)
+    (
+        expected_labels,
+        predicted_labels,
+        case_results,
+        failed_cases,
+        not_run_cases,
+    ) = evaluate_cases(evaluation_cases)
 
-    metrics = calculate_metrics(expected_labels, predicted_labels)
+    metrics = None
 
-    print("\nEvaluation metrics:")
-    print(f"Accuracy: {metrics['accuracy']:.2%}")
-    print(f"Correct: {metrics['correct']}/{metrics['total']}")
-    print("Expected labels:", metrics["expected_distribution"])
-    print("Predicted labels:", metrics["predicted_distribution"])
-    
-    #  Confusion Matrix
-    labels = [
-        "Supported",
-        "Contradicted",
-        "Unsupported",
-        "Uncertain",
-    ]
-    
-    print("\nConfusion Matrix:")
-    print(f"{'Actual / Predicted':<20}", end="")
+    if expected_labels:
+        metrics = calculate_metrics(
+            expected_labels,
+            predicted_labels,
+        )
 
-    for label in labels:
-        print(f"{label:<15}", end="")
+    save_evaluation_report(
+        case_results,
+        metrics,
+        failed_cases,
+        not_run_cases,
+        len(evaluation_cases),
+    )
 
-    print()
+    if metrics is not None:
+        print("\nEvaluation metrics:")
+        print(f"Accuracy: {metrics['accuracy']:.2%}")
+        print(
+            f"Correct: {metrics['correct']}/{metrics['total']}"
+        )
 
-    for actual in labels:
-        print(f"{actual:<20}", end="")
+        print(
+            "Expected labels:",
+            metrics["expected_distribution"],
+        )
 
-        for predicted in labels:
-            value = metrics["confusion_matrix"][actual][predicted]
-            print(f"{value:<15}", end="")
+        print(
+            "Predicted labels:",
+            metrics["predicted_distribution"],
+        )
+
+        labels = [
+            "Supported",
+            "Contradicted",
+            "Unsupported",
+            "Uncertain",
+        ]
+
+        print("\nConfusion Matrix:")
+        print(f"{'Actual / Predicted':<20}", end="")
+
+        for label in labels:
+            print(f"{label:<15}", end="")
 
         print()
-        
-    # Per-class metrics
-    print("\nPer-Class Metrics:")
 
-    for label, values in metrics["class_metrics"].items():
-        print(f"\n{label}")
-        print(f"Precision: {values['precision']:.2%}")
-        print(f"Recall:    {values['recall']:.2%}")
-        print(f"F1-score:  {values['f1_score']:.2%}")
+        for actual in labels:
+            print(f"{actual:<20}", end="")
 
+            for predicted in labels:
+                value = metrics["confusion_matrix"][actual][predicted]
+                print(f"{value:<15}", end="")
+
+            print()
+
+        print("\nPer-Class Metrics:")
+
+        for label, values in metrics["class_metrics"].items():
+            print(f"\n{label}")
+            print(f"Precision: {values['precision']:.2%}")
+            print(f"Recall:    {values['recall']:.2%}")
+            print(f"F1-score:  {values['f1_score']:.2%}")
+
+    else:
+        print("\nNo cases completed. Metrics could not be calculated.")
+
+    print(
+        f"\nEvaluation finished: "
+        f"{len(case_results)}/{len(evaluation_cases)} cases evaluated."
+    )
+
+    print(f"Failed cases: {len(failed_cases)}")
+    print(f"Not-run cases: {len(not_run_cases)}")
+
+    if failed_cases or not_run_cases:
+        raise SystemExit(1)
 

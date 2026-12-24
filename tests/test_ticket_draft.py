@@ -1,11 +1,13 @@
 import json
 
 import pytest
+from sqlalchemy.orm import Session
 from fastapi.testclient import TestClient
 
 from app.api.tickets import get_db, get_draft_provider
 from app.db.models import KnowledgeDocument, KnowledgePassage, Ticket
 from app.main import app
+from tests.conftest import db_session
 
 
 @pytest.fixture
@@ -55,6 +57,14 @@ def test_ticket_draft_uses_relevant_evidence_and_returns_source_references(
     ticket = add_ticket(db_session, "What is the refund processing time?")
     passage = add_refund_passage(db_session)
 
+    db_session.commit()
+
+    def override_get_db():
+        with Session(bind=db_session.get_bind()) as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+
     def provider(prompt):
         if prompt.startswith("Verify the factual claims"):
             return json.dumps(
@@ -74,7 +84,12 @@ def test_ticket_draft_uses_relevant_evidence_and_returns_source_references(
         assert passage.content in prompt
         return f"Refund processing takes five business days. [{passage.id}]"
 
-    app.dependency_overrides[get_draft_provider] = lambda: provider
+    def override_get_draft_provider():
+        return provider
+
+    app.dependency_overrides[get_draft_provider] = (
+        override_get_draft_provider
+    )
     response = client.post(f"/tickets/{ticket.id}/draft")
 
     assert response.status_code == 200
@@ -333,7 +348,8 @@ def test_ticket_draft_calls_gemini_interactions_with_retrieved_evidence(
     assert result["verification"]["claims"][0]["verdict"] == "Supported"
     assert client_factory.call_count == 2
     assert all(
-        call.kwargs == {"api_key": "test-key"}
+        call.kwargs["api_key"] == "test-key"
+        and call.kwargs["http_options"].retry_options.attempts == 1
         for call in client_factory.call_args_list
     )
     assert gemini_client.interactions.create.call_count == 2
@@ -373,5 +389,12 @@ def test_ticket_draft_reports_gemini_interactions_failure(
 
     assert response.status_code == 502
     assert response.json()["detail"] == "Draft provider failed"
-    client_factory.assert_called_once_with(api_key="test-key")
+    client_factory.assert_called_once()
+    assert client_factory.call_args.kwargs["api_key"] == "test-key"
+    assert (
+        client_factory.call_args.kwargs[
+            "http_options"
+        ].retry_options.attempts
+        == 1
+    )
     gemini_client.__exit__.assert_called_once()

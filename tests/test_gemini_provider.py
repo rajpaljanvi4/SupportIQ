@@ -1,0 +1,122 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from google.genai import types
+from google.genai.errors import ClientError, ServerError
+
+import app.api.tickets as tickets_api
+
+
+def mock_genai_client(monkeypatch, responses):
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.interactions.create.side_effect = responses
+    client_factory = MagicMock(return_value=client)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(tickets_api.genai, "Client", client_factory)
+    return client, client_factory
+
+
+def service_unavailable():
+    return ServerError(
+        503,
+        {"status": "UNAVAILABLE", "message": "Service unavailable"},
+    )
+
+
+def test_provider_retries_sdk_503_with_capped_exponential_backoff(
+    monkeypatch,
+):
+    client, _client_factory = mock_genai_client(
+        monkeypatch,
+        [
+            service_unavailable(),
+            service_unavailable(),
+            SimpleNamespace(output_text="verified"),
+        ],
+    )
+    sleep = MagicMock()
+    monkeypatch.setattr(tickets_api.time, "sleep", sleep)
+
+    provider = tickets_api.get_draft_provider()
+
+    assert provider("prompt") == "verified"
+    assert client.interactions.create.call_count == 3
+    assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
+
+
+def test_provider_raises_after_retry_budget_is_exhausted(monkeypatch):
+    client, _client_factory = mock_genai_client(
+        monkeypatch,
+        [service_unavailable() for _ in range(4)],
+    )
+    sleep = MagicMock()
+    monkeypatch.setattr(tickets_api.time, "sleep", sleep)
+
+    provider = tickets_api.get_draft_provider()
+
+    with pytest.raises(ServerError) as error:
+        provider("prompt")
+
+    assert error.value.code == 503
+    assert client.interactions.create.call_count == 4
+    assert [call.args[0] for call in sleep.call_args_list] == [1, 2, 4]
+
+
+def test_provider_configures_sdk_retry_options(monkeypatch):
+    client, client_factory = mock_genai_client(
+        monkeypatch,
+        [SimpleNamespace(output_text="verified")],
+    )
+
+    provider = tickets_api.get_draft_provider()
+
+    assert provider("prompt") == "verified"
+    client_factory.assert_called_once()
+    options = client_factory.call_args.kwargs["http_options"]
+    assert isinstance(options, types.HttpOptions)
+    assert options.retry_options.attempts == 1
+    client.interactions.create.assert_called_once()
+
+
+def test_provider_does_not_retry_429_and_raises_clear_provider_error(
+    monkeypatch,
+):
+    rate_limit_error = ClientError(
+        429,
+        {"status": "RESOURCE_EXHAUSTED", "message": "Rate limited"},
+    )
+    client, _client_factory = mock_genai_client(monkeypatch, [rate_limit_error])
+    sleep = MagicMock()
+    monkeypatch.setattr(tickets_api.time, "sleep", sleep)
+
+    provider = tickets_api.get_draft_provider()
+
+    with pytest.raises(
+        tickets_api.DraftProviderError,
+        match="rate limit or quota exhausted",
+    ):
+        provider("prompt")
+
+    client.interactions.create.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_provider_does_not_retry_other_non_503_errors(monkeypatch):
+    server_error = ServerError(
+        500,
+        {"status": "INTERNAL", "message": "Server error"},
+    )
+    client, _client_factory = mock_genai_client(monkeypatch, [server_error])
+    sleep = MagicMock()
+    monkeypatch.setattr(tickets_api.time, "sleep", sleep)
+
+    provider = tickets_api.get_draft_provider()
+
+    with pytest.raises(ServerError) as error:
+        provider("prompt")
+
+    assert error.value.code == 500
+    client.interactions.create.assert_called_once()
+    sleep.assert_not_called()

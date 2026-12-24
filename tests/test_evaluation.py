@@ -63,13 +63,13 @@ def test_evaluation_reports_partial_results_and_unattempted_cases(
     assert expected == ["Supported"]
     assert predicted == ["Supported"]
     assert results[0]["correct"] is True
-    assert failed == [
-        {
-            "case_id": "case-2",
-            "error": "Claim verification failed",
-            "reason": "Provider failure",
-        }
-    ]
+    
+    assert len(failed) == 1
+    assert failed[0]["case_id"] == "case-2"
+    assert failed[0]["error"].startswith(
+        "Claim verification failed: ServerError: 503"
+    )
+    assert failed[0]["reason"] == "Provider failure"
     assert not_run == [
         {
             "case_id": "case-3",

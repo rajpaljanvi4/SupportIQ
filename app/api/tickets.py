@@ -3,7 +3,6 @@ import os
 import time
 from google import genai
 from google.genai import types
-from google.genai.errors import ClientError, ServerError
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -52,15 +51,17 @@ def get_draft_provider() -> DraftProvider | None:
 
                 return response.output_text or ""
 
-            except ClientError as exc:
-                if exc.code == 429:
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                if status_code is None:
+                    status_code = getattr(exc, "code", None)
+
+                if status_code == 429:
                     raise DraftProviderError(
                         "Gemini rate limit or quota exhausted (HTTP 429)"
                     ) from exc
-                raise
-            except ServerError as exc:
                 if (
-                    exc.code != 503
+                    status_code != 503
                     or attempt == MAX_PROVIDER_ATTEMPTS - 1
                 ):
                     raise

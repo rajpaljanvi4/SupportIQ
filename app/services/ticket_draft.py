@@ -2,6 +2,7 @@ from collections.abc import Callable
 import json
 from typing import Literal, NotRequired, TypedDict
 
+from sqlalchemy import exc
 from sqlalchemy.orm import Session
 
 from app.db.models import Ticket
@@ -222,5 +223,11 @@ def verify_draft_claims(
 
         return {"claims": validated_claims}
 
+    except DraftProviderError:
+        raise
+
     except Exception as exc:
-        raise DraftProviderError("Claim verification failed") from exc
+        error_details = f"{type(exc).__name__}: {exc}"
+        raise DraftProviderError(
+            f"Claim verification failed: {error_details}"
+        ) from exc

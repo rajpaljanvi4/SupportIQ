@@ -3,9 +3,17 @@ from unittest.mock import MagicMock
 
 import pytest
 from google.genai import types
-from google.genai.errors import ClientError, ServerError
+from google.genai.errors import ServerError
 
 import app.api.tickets as tickets_api
+
+
+class InteractionsSDKError(Exception):
+    def __init__(self, status_code, code=None):
+        self.status_code = status_code
+        if code is not None:
+            self.code = code
+        super().__init__(f"HTTP {status_code}")
 
 
 def mock_genai_client(monkeypatch, responses):
@@ -31,8 +39,8 @@ def test_provider_retries_sdk_503_with_capped_exponential_backoff(
     client, _client_factory = mock_genai_client(
         monkeypatch,
         [
-            service_unavailable(),
-            service_unavailable(),
+            InteractionsSDKError(503),
+            InteractionsSDKError(503),
             SimpleNamespace(output_text="verified"),
         ],
     )
@@ -83,10 +91,7 @@ def test_provider_configures_sdk_retry_options(monkeypatch):
 def test_provider_does_not_retry_429_and_raises_clear_provider_error(
     monkeypatch,
 ):
-    rate_limit_error = ClientError(
-        429,
-        {"status": "RESOURCE_EXHAUSTED", "message": "Rate limited"},
-    )
+    rate_limit_error = InteractionsSDKError(429)
     client, _client_factory = mock_genai_client(monkeypatch, [rate_limit_error])
     sleep = MagicMock()
     monkeypatch.setattr(tickets_api.time, "sleep", sleep)
@@ -104,19 +109,16 @@ def test_provider_does_not_retry_429_and_raises_clear_provider_error(
 
 
 def test_provider_does_not_retry_other_non_503_errors(monkeypatch):
-    server_error = ServerError(
-        500,
-        {"status": "INTERNAL", "message": "Server error"},
-    )
+    server_error = InteractionsSDKError(500, code=503)
     client, _client_factory = mock_genai_client(monkeypatch, [server_error])
     sleep = MagicMock()
     monkeypatch.setattr(tickets_api.time, "sleep", sleep)
 
     provider = tickets_api.get_draft_provider()
 
-    with pytest.raises(ServerError) as error:
+    with pytest.raises(InteractionsSDKError) as error:
         provider("prompt")
 
-    assert error.value.code == 500
+    assert error.value.status_code == 500
     client.interactions.create.assert_called_once()
     sleep.assert_not_called()

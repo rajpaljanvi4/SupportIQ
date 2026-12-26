@@ -1,3 +1,4 @@
+import argparse
 import json
 import sys
 from datetime import datetime, timezone
@@ -24,6 +25,17 @@ from app.services.ticket_draft import (
 
 DATASET_PATH = PROJECT_ROOT / "eval_cases.jsonl"
 
+OFFLINE_PREDICTIONS_PATH = (
+    PROJECT_ROOT / "evaluation" / "offline_predictions.jsonl"
+)
+
+VALID_LABELS = {
+    "Supported",
+    "Contradicted",
+    "Unsupported",
+    "Uncertain",
+}
+
 
 def load_evaluation_cases():
     cases = []
@@ -35,6 +47,126 @@ def load_evaluation_cases():
 
     return cases
 
+def load_offline_predictions(cases):
+    predictions = {}
+
+    with OFFLINE_PREDICTIONS_PATH.open(
+        "r",
+        encoding="utf-8",
+    ) as file:
+
+        for line_number, line in enumerate(file, start=1):
+            if not line.strip():
+                continue
+
+            try:
+                prediction = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid JSON at line {line_number}: {exc}"
+                ) from exc
+
+            case_id = prediction.get("case_id")
+
+            if not case_id:
+                raise ValueError(
+                    f"Missing case_id at line {line_number}"
+                )
+
+            if case_id in predictions:
+                raise ValueError(
+                    f"Duplicate prediction for {case_id}"
+                )
+
+            label = prediction.get("predicted_label")
+
+            if label not in VALID_LABELS:
+                raise ValueError(
+                    f"Invalid predicted label for {case_id}: {label}"
+                )
+
+            rationale = prediction.get("rationale")
+
+            if not isinstance(rationale, str) or not rationale.strip():
+                raise ValueError(
+                    f"Missing rationale for {case_id}"
+                )
+
+            references = prediction.get("references")
+
+            if not isinstance(references, list):
+                raise ValueError(
+                    f"References must be a list for {case_id}"
+                )
+
+            predictions[case_id] = prediction
+
+    expected_ids = {case["case_id"] for case in cases}
+    actual_ids = set(predictions)
+
+    missing_ids = expected_ids - actual_ids
+    extra_ids = actual_ids - expected_ids
+
+    if missing_ids:
+        raise ValueError(
+            f"Missing offline predictions: {sorted(missing_ids)}"
+        )
+
+    if extra_ids:
+        raise ValueError(
+            f"Unknown offline case IDs: {sorted(extra_ids)}"
+        )
+
+    return predictions
+
+
+def evaluate_cases_offline(cases):
+    predictions = load_offline_predictions(cases)
+
+    expected_labels = []
+    predicted_labels = []
+    case_results = []
+
+    for case in cases:
+        prediction = predictions[case["case_id"]]
+
+        expected = case["expected_label"]
+        predicted = prediction["predicted_label"]
+
+        is_correct = predicted == expected
+
+        expected_labels.append(expected)
+        predicted_labels.append(predicted)
+
+        case_result = {
+            "case_id": case["case_id"],
+            "evidence": case["evidence"],
+            "claim": case["claim"],
+            "expected_label": expected,
+            "predicted_label": predicted,
+            "correct": is_correct,
+            "rationale": prediction["rationale"],
+            "references": prediction["references"],
+        }
+
+        case_results.append(case_result)
+
+        print(
+            f"{case['case_id']}: "
+            f"Expected={expected}, "
+            f"Predicted={predicted}, "
+            f"Correct={is_correct}"
+        )
+
+    print("\nOffline evaluation completed.")
+
+    return (
+        expected_labels,
+        predicted_labels,
+        case_results,
+        [],
+        [],
+    )
 
 def calculate_metrics(expected_labels, predicted_labels):
     labels = [
@@ -136,6 +268,7 @@ def save_evaluation_report(
     failed_cases,
     not_run_cases,
     total_dataset_cases,
+    mode="live",
 ):
     reports_dir = PROJECT_ROOT / "evaluation" / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -148,6 +281,9 @@ def save_evaluation_report(
 
     report = {
         "evaluation_timestamp": timestamp.isoformat(),
+        "evaluation_mode": mode,
+        "model_evaluated": mode == "live",
+        "offline_simulation": mode == "offline",
         "dataset": DATASET_PATH.name,
         "status": (
             "completed"
@@ -297,21 +433,46 @@ def evaluate_cases(cases):
 
     
 
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="SupportIQ Evaluation Runner"
+    )
+
+    parser.add_argument(
+        "--mode",
+        choices=["live", "offline"],
+        default="live",
+        help="Choose live Gemini or offline evaluation",
+    )
+
+    args = parser.parse_args()
+
     evaluation_cases = load_evaluation_cases()
 
+    print(f"\nEvaluation Mode: {args.mode.upper()}")
     print(f"Total evaluation cases: {len(evaluation_cases)}")
 
     for case in evaluation_cases:
         print(case["case_id"], "->", case["expected_label"])
 
-    (
-        expected_labels,
-        predicted_labels,
-        case_results,
-        failed_cases,
-        not_run_cases,
-    ) = evaluate_cases(evaluation_cases)
+    if args.mode == "offline":
+        (
+            expected_labels,
+            predicted_labels,
+            case_results,
+            failed_cases,
+            not_run_cases,
+        ) = evaluate_cases_offline(evaluation_cases)
+
+    else:
+        (
+            expected_labels,
+            predicted_labels,
+            case_results,
+            failed_cases,
+            not_run_cases,
+        ) = evaluate_cases(evaluation_cases)
 
     metrics = None
 
@@ -327,6 +488,7 @@ if __name__ == "__main__":
         failed_cases,
         not_run_cases,
         len(evaluation_cases),
+        args.mode,
     )
 
     if metrics is not None:
@@ -391,4 +553,3 @@ if __name__ == "__main__":
 
     if failed_cases or not_run_cases:
         raise SystemExit(1)
-

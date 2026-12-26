@@ -1,0 +1,4 @@
+{"case_id":"E001","predicted_label":"Supported","rationale":"The evidence explicitly states that refund processing takes five business days.","references":["1"]}
+{"case_id":"E002","predicted_label":"Contradicted","rationale":"The evidence states five business days, which contradicts the ten-day claim.","references":["1"]}
+{"case_id":"E003","predicted_label":"Unsupported","rationale":"The provided evidence does not mention cash refunds.","references":[]}
+{"case_id":"E004","predicted_label":"Supported","rationale":"The evidence explicitly states five business days, supporting the five-day part of the claim.","references":["1"]}

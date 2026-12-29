@@ -142,3 +142,66 @@ def test_provider_propagates_timeout_without_retry(monkeypatch):
     assert error.value is timeout_error
     client.interactions.create.assert_called_once()
     sleep.assert_not_called()
+
+
+def test_provider_logs_success_and_request_duration(monkeypatch):
+    client, _client_factory = mock_genai_client(
+        monkeypatch,
+        [SimpleNamespace(output_text="verified")],
+    )
+
+    info_log = MagicMock()
+    monkeypatch.setattr(tickets_api.logger, "info", info_log)
+
+    provider = tickets_api.get_draft_provider()
+
+    assert provider("prompt") == "verified"
+    client.interactions.create.assert_called_once()
+
+    log_messages = [
+        call.args[0] for call in info_log.call_args_list
+    ]
+
+    assert any(
+        "Gemini request started" in message
+        for message in log_messages
+    )
+    assert any(
+        "Gemini request succeeded" in message
+        for message in log_messages
+    )
+
+    success_call = next(
+        call for call in info_log.call_args_list
+        if "Gemini request succeeded" in call.args[0]
+    )
+
+    assert success_call.args[2] >= 0
+
+
+def test_provider_logs_failure_details(monkeypatch):
+    server_error = InteractionsSDKError(500)
+
+    client, _client_factory = mock_genai_client(
+        monkeypatch,
+        [server_error],
+    )
+
+    error_log = MagicMock()
+    monkeypatch.setattr(tickets_api.logger, "error", error_log)
+
+    provider = tickets_api.get_draft_provider()
+
+    with pytest.raises(InteractionsSDKError):
+        provider("prompt")
+
+    client.interactions.create.assert_called_once()
+
+    error_call = next(
+        call for call in error_log.call_args_list
+        if "Gemini request failed" in call.args[0]
+    )
+
+    assert error_call.args[3] == 500
+    assert error_call.args[4] == "InteractionsSDKError"
+    assert error_call.args[2] >= 0
